@@ -3,6 +3,7 @@ import torch
 
 from .adapters import (
     run_aggregate_loss_across_microbatch as aggregate_loss_across_microbatch,
+    run_compute_entropy as compute_entropy,
     run_compute_group_normalized_rewards as compute_group_normalized_rewards,
     run_compute_policy_gradient_loss as compute_policy_gradient_loss,
     run_compute_rollout_rewards as compute_rollout_rewards,
@@ -57,6 +58,14 @@ def test_compute_rollout_rewards(numpy_snapshot, reward_fn, rollout_responses, r
     )
 
     numpy_snapshot.assert_match(raw_rewards)
+
+
+def test_compute_entropy_zero_probabilities_are_finite():
+    logits = torch.tensor([[1000.0, -1000.0, -1000.0], [0.0, 0.0, 0.0]])
+    entropy = compute_entropy(logits)
+
+    assert torch.isfinite(entropy).all()
+    assert torch.all(entropy >= 0)
 
 
 def test_compute_group_normalized_rewards_grpo(numpy_snapshot, advantage_eps):

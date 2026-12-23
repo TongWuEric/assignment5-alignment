@@ -4,6 +4,7 @@ import os
 from typing import Any, Callable, Literal
 
 import torch
+import torch.nn.functional as F
 from torch import Tensor
 from torch.utils.data import Dataset
 from transformers import PreTrainedTokenizerBase
@@ -46,8 +47,43 @@ def run_tokenize_prompt_and_output(
                 with labels, with value 1 where the corresponding label token
                 is part of the response and 0 otherwise.
     """
-    raise NotImplementedError
+    #第一步要先拼接,不要把prompt和output分开处理，而是拼接到一起之后再进行掩码
+    full_sequence_ids = [] #先用list来存储拼接后的token id
+    padding_length = 0
+    prompt_length_index = [] 
+    output_length_index = []
+    #since the input is list[str] so len(prompt_strs), each str is a promt!
+    for i in range(len(prompt_strs)):
+        prompt_ids_i = tokenizer.encode(prompt_strs[i])
+        output_ids_i = tokenizer.encode(output_strs[i])
+        full_sequence_ids_i = prompt_ids_i + output_ids_i
+        full_sequence_ids.append(full_sequence_ids_i)
+        #记录prompt和output的长度，方便后续的mask操作
+        prompt_length_index.append(len(prompt_ids_i))
+        output_length_index.append(len(output_ids_i)+prompt_length_index[i])
+        padding_length = max(padding_length, len(full_sequence_ids_i))
+    #得到tensor格式的拼接后的结果
+    B = len(full_sequence_ids)
+    pad_id = tokenizer.pad_token_id  #这个是专门用来补齐padding的token的id
+    full = torch.full((B, padding_length), pad_id, dtype=torch.long)
+    for i, ids in enumerate(full_sequence_ids):
+        full[i, :len(ids)] = torch.tensor(ids, dtype=torch.long)
+    full_sequence_ids = full
 
+    raw_mask = torch.zeros((B,padding_length), dtype=torch.bool)
+    for i in range(len(prompt_strs)):
+        raw_mask[i, :prompt_length_index[i]] = False #prompt部分为True
+        raw_mask[i, prompt_length_index[i]:output_length_index[i]] = True #output部分为True
+        raw_mask[i, output_length_index[i]:] = False #padding部分为False
+
+    return {"input_ids": full_sequence_ids[:, :-1], "labels": full_sequence_ids[:, 1:], "response_mask": raw_mask[:, 1:]}
+
+def run_compute_entropy(logits: torch.Tensor) -> torch.Tensor:
+    probs = F.softmax(logits, dim=-1)
+    #entropy = -torch.sum(probs * torch.log(probs), dim=-1)
+    safe_probs = probs.clamp_min(torch.finfo(probs.dtype).tiny)
+    entropy = -(safe_probs * torch.log(safe_probs)).sum(dim=-1)
+    return entropy
 
 def run_get_response_log_probs(
     model: torch.nn.Module,
@@ -77,12 +113,27 @@ def run_get_response_log_probs(
             "log_probs"
                 shape (batch_size, sequence_length), conditional
                 log-probabilities log p_(theta)(x_t | x_(<t)).
-            "token_entropy"
+            "token_entropy"--> it is different from cross entropy
                 optional, shape (batch_size, sequence_length), per-token
                 entropy for each position (present only if
                 return_token_entropy=True).
     """
-    raise NotImplementedError
+    # print("!!input_ids: ", input_ids)
+    # print("!!labels: ", labels)
+    outputs = model(input_ids, return_dict=True)#The output from model is tensor with the predicted unnormalized next-word distribution for each token
+    logits = outputs.logits # (batch_size, sequence_length, vocab_size)
+
+    probs = F.log_softmax(logits, dim=-1)
+    # print("probs: ", probs)
+    labels = labels.unsqueeze(-1) # (batch_size, sequence_length, 1)
+    log_probs = torch.gather(probs, dim=-1, index=labels) # (batch_size, sequence_length)
+    # print("log_probs: ", log_probs)
+    log_probs = log_probs.squeeze(-1) # (batch_size, sequence_length)
+    if return_token_entropy:
+        entropy = run_compute_entropy(logits)
+        return {"log_probs": log_probs, "token_entropy": entropy}
+    else:
+        return {"log_probs": log_probs}
 
 
 def run_compute_rollout_rewards(
@@ -114,7 +165,43 @@ def run_compute_rollout_rewards(
                 Reward statistics to log. At minimum, include the mean total
                 and format rewards over the rollout batch.
     """
-    raise NotImplementedError
+    if len(rollout_responses) != len(repeated_ground_truths):
+        raise ValueError(
+            "rollout_responses and repeated_ground_truths must have the same length, "
+            f"got {len(rollout_responses)} and {len(repeated_ground_truths)}."
+        )
+
+    raw_rewards: list[float] = []
+    format_rewards: list[float] = []
+    answer_rewards: list[float] = []
+    for response, ground_truth in zip(rollout_responses, repeated_ground_truths):
+        reward_dict = reward_fn(response, ground_truth)
+        missing_keys = {"reward", "format_reward", "answer_reward"} - set(reward_dict)
+        if missing_keys:
+            raise KeyError(
+                "reward_fn must return keys 'reward', 'format_reward', and 'answer_reward'; "
+                f"missing {sorted(missing_keys)}."
+            )
+
+        raw_rewards.append(float(reward_dict["reward"]))
+        format_rewards.append(float(reward_dict["format_reward"]))
+        answer_rewards.append(float(reward_dict["answer_reward"]))
+
+    if raw_rewards:
+        mean_total_reward = sum(raw_rewards) / len(raw_rewards)
+        mean_format_reward = sum(format_rewards) / len(format_rewards)
+        mean_answer_reward = sum(answer_rewards) / len(answer_rewards)
+    else:
+        mean_total_reward = 0.0
+        mean_format_reward = 0.0
+        mean_answer_reward = 0.0
+
+    metadata: dict[str, float] = {
+        "mean_total_reward": mean_total_reward,
+        "mean_format_reward": mean_format_reward,
+        "mean_answer_reward": mean_answer_reward,
+    }
+    return torch.tensor(raw_rewards, dtype=torch.float32), metadata
 
 
 def run_compute_group_normalized_rewards(
@@ -153,7 +240,55 @@ def run_compute_group_normalized_rewards(
                 your choice of other statistics to log (e.g. mean, std, max/min
                 of rewards).
     """
-    raise NotImplementedError
+    if group_size <= 0:
+        raise ValueError(f"group_size must be positive, got {group_size}.")
+
+    rewards = raw_rewards.reshape(-1)
+    if rewards.numel() % group_size != 0:
+        raise ValueError(
+            "raw_rewards must contain an integer number of groups; "
+            f"got {rewards.numel()} elements for group_size={group_size}."
+        )
+
+    grouped_rewards = rewards.reshape(-1, group_size)
+    group_mean = grouped_rewards.mean(dim=-1, keepdim=True)
+    if group_size == 1:
+        group_std = torch.zeros_like(group_mean)
+    else:
+        group_std = grouped_rewards.std(dim=-1, keepdim=True, unbiased=True)
+
+    if baseline == "mean":
+        centered_rewards = grouped_rewards - group_mean
+    elif baseline == "none":
+        centered_rewards = grouped_rewards.clone()
+    else:
+        raise ValueError(f"Unsupported baseline: {baseline!r}. Expected 'mean' or 'none'.")
+
+    if advantage_normalizer == "std":
+        normalized_rewards = centered_rewards / (group_std + advantage_eps)
+    elif advantage_normalizer == "mean":
+        normalized_rewards = centered_rewards / (group_mean + advantage_eps)
+    elif advantage_normalizer == "none":
+        normalized_rewards = centered_rewards
+    else:
+        raise ValueError(
+            f"Unsupported advantage_normalizer: {advantage_normalizer!r}. "
+            "Expected 'std', 'none', or 'mean'."
+        )
+
+    advantages = normalized_rewards.reshape(-1)
+    max_adv = float(advantages.max().item()) if advantages.numel() > 0 else 0.0
+    min_adv = float(advantages.min().item()) if advantages.numel() > 0 else 0.0
+    mean_adv = float(advantages.mean().item()) if advantages.numel() > 0 else 0.0
+    std_adv = float(advantages.std(unbiased=False).item()) if advantages.numel() > 0 else 0.0
+
+    metadata: dict[str, float] = {
+        "mean_advantage": mean_adv,
+        "std_advantage": std_adv,
+        "min_advantage": min_adv,
+        "max_advantage": max_adv,
+    }
+    return advantages, metadata
 
 
 def run_compute_policy_gradient_loss(
@@ -173,7 +308,7 @@ def run_compute_policy_gradient_loss(
             Shape (batch_size,) or (batch_size, 1), scalar reward/advantage for
             each rollout response.
         policy_log_probs: torch.Tensor
-            Shape (batch_size, sequence_length), logprobs for each token.
+            Shape (batch_size, sequence_length), logprobs for each token.the output from run_get_response_log_probs, which contains the logprobs for promt+response
         importance_reweighting_method: Literal["none", "noclip", "grpo", "gspo"]
             "none": no importance reweighting; "noclip": apply importance
             reweighting without clipping; "grpo": do PPO/GRPO-style
@@ -200,7 +335,70 @@ def run_compute_policy_gradient_loss(
                 Statistics from the underlying loss call, such as
                 clip-fraction components.
     """
-    raise NotImplementedError
+    if raw_rewards_or_advantages.ndim == 0:
+        advantages = raw_rewards_or_advantages.reshape(1).expand(policy_log_probs.shape[0])
+    elif raw_rewards_or_advantages.ndim == 1:
+        advantages = raw_rewards_or_advantages
+    elif raw_rewards_or_advantages.ndim == 2 and raw_rewards_or_advantages.shape[1] == 1:
+        advantages = raw_rewards_or_advantages.squeeze(1)
+    else:
+        raise ValueError(
+            "raw_rewards_or_advantages must have shape (batch_size,) or (batch_size, 1), "
+            f"got {raw_rewards_or_advantages.shape!r}."
+        )
+
+    adv = advantages.view(-1, 1).expand(-1, policy_log_probs.shape[1])
+
+    if importance_reweighting_method == "none":
+        loss = -(adv * policy_log_probs)
+        metadata = {
+            "clip_fraction": torch.zeros_like(policy_log_probs, dtype=torch.float32),
+            "ratio": torch.ones_like(policy_log_probs, dtype=torch.float32),
+        }
+        return loss, metadata
+
+    if old_log_probs is None:
+        raise ValueError("old_log_probs must be provided when importance_reweighting_method != 'none'.")
+    #since the input is log prob so it use exp to transfer back to do ratio
+    #for GRPO, this ratio contains each token ratio for promt+response. masking for response loss is done in run_aggregate_loss_across_microbatch
+    ratio = torch.exp(policy_log_probs - old_log_probs)
+
+    if importance_reweighting_method == "noclip":
+        loss = -(adv * ratio)
+        metadata = {
+            "clip_fraction": torch.zeros_like(policy_log_probs, dtype=torch.float32),
+            "ratio": ratio.detach(),
+        }
+        return loss, metadata
+
+    if cliprange is None:
+        raise ValueError("cliprange is required for grpo or gspo.")
+
+    if importance_reweighting_method == "grpo":
+        clipped = torch.clamp(ratio, 1.0 - cliprange, 1.0 + cliprange)
+        loss = -(adv * torch.minimum(ratio, clipped))
+        metadata = {
+            "clip_fraction": ((ratio < 1.0 - cliprange) | (ratio > 1.0 + cliprange)).to(torch.float32),
+            "ratio": ratio.detach(),
+        }
+        return loss, metadata
+
+    if importance_reweighting_method == "gspo":
+        mask = torch.ones_like(policy_log_probs, dtype=torch.bool) if response_mask is None else response_mask.bool()
+        seq_log_ratio = ((policy_log_probs - old_log_probs) * mask.to(policy_log_probs.dtype)).sum(dim=-1)
+        seq_log_ratio = seq_log_ratio / mask.sum(dim=-1).clamp_min(1).to(policy_log_probs.dtype)
+        seq_ratio = torch.exp(seq_log_ratio)
+        clipped = torch.clamp(seq_ratio, 1.0 - cliprange, 1.0 + cliprange)
+        loss = -(advantages.view(-1, 1) * torch.minimum(seq_ratio, clipped).view(-1, 1)).expand(-1, policy_log_probs.shape[1])
+        metadata = {
+            "clip_fraction": ((seq_ratio < 1.0 - cliprange) | (seq_ratio > 1.0 + cliprange)).to(torch.float32).view(-1, 1).expand(-1, policy_log_probs.shape[1]),
+            "ratio": seq_ratio.view(-1, 1).expand(-1, policy_log_probs.shape[1]),
+        }
+        return loss, metadata
+
+    raise ValueError(
+        f"Unsupported importance_reweighting_method: {importance_reweighting_method!r}."
+    )
 
 
 def run_aggregate_loss_across_microbatch(
@@ -232,9 +430,31 @@ def run_aggregate_loss_across_microbatch(
             A scalar containing the average loss. Make sure you can later call
             backward on this loss.
     """
-    raise NotImplementedError
+    if per_token_policy_gradient_loss.shape != mask.shape:
+        raise ValueError(
+            "per_token_policy_gradient_loss and mask must have the same shape; "
+            f"got {per_token_policy_gradient_loss.shape!r} and {mask.shape!r}."
+        )
 
+    mask = mask.to(dtype=torch.bool)
+    masked_loss = per_token_policy_gradient_loss * mask.to(per_token_policy_gradient_loss.dtype)
 
+    if loss_normalization == "sequence":
+        seq_lengths = mask.sum(dim=-1).clamp_min(1).to(masked_loss.dtype)
+        per_sequence_loss = masked_loss.sum(dim=-1) / seq_lengths
+        return per_sequence_loss.mean()
+
+    if loss_normalization == "constant":
+        if normalization_constant is None:
+            raise ValueError("normalization_constant is required when loss_normalization == 'constant'.")
+        return masked_loss.sum() / normalization_constant
+
+    raise ValueError(
+        "Unsupported loss_normalization: "
+        f"{loss_normalization!r}. Expected 'sequence' or 'constant'."
+    )
+
+#https://github.com/Asunazzz123/learning-code/blob/49e845595468d4d40a54a51144d6137a00ae09b6/learning_code/CS336/assignment5-alignment/cs336_alignment/grpo.py#L474
 def run_grpo_train_step(
     model: torch.nn.Module,
     tokenizer: PreTrainedTokenizerBase,
@@ -321,8 +541,116 @@ def run_grpo_train_step(
                 Dict with metadata from the underlying loss call, gradient norm
                 before clipping, and any other statistics you might want to log.
     """
-    raise NotImplementedError
+    metadata = {}
+    # 1. 对整个 rollout batch 打分，得到每条回答的原始奖励
+    raw_rewards, metadata_step1 = run_compute_rollout_rewards(
+        reward_fn=reward_fn,
+        rollout_responses=rollout_responses,
+        repeated_ground_truths=repeated_ground_truths
+    )
 
+    # 2. 按题目分组计算 advantages，在划分 microbatch 前完成组内比较
+    advantages , metadata_step2 = run_compute_group_normalized_rewards(
+        raw_rewards=raw_rewards,
+        group_size=group_size,
+        baseline=baseline,
+        advantage_eps=advantage_eps,
+        advantage_normalizer=advantage_normalizer
+    )
+    # advantages 作为固定训练信号，放到模型所在设备
+    device = next(model.parameters()).device
+    advantages = advantages.detach().to(device=device)
+
+    # print("!!!repeated_prompts: ", repeated_prompts)
+    # print("!!!rollout_responses: ", rollout_responses)
+    # 3. 对 prompt 和回答 Tokenize，构造输入、标签和回答 mask
+    tokenized = run_tokenize_prompt_and_output(
+        prompt_strs=repeated_prompts,
+        output_strs=rollout_responses,
+        tokenizer=tokenizer
+    )
+
+    # 将训练张量移到模型所在设备，旧策略 log_probs 不参与反向传播
+    input_ids = tokenized["input_ids"].to(device=device)
+    labels = tokenized["labels"].to(device=device)
+    response_mask = tokenized["response_mask"].to(device=device)
+    if old_log_probs is not None:
+        old_log_probs = old_log_probs.detach().to(device=device)
+    # 4. 根据梯度累积步数，将 batch 划分为等大小的 microbatch
+    batch_size = input_ids.shape[0]
+
+    assert gradient_accumulation_steps > 0
+    assert batch_size > 0
+    assert batch_size % gradient_accumulation_steps == 0
+
+    microbatch_size = batch_size // gradient_accumulation_steps
+
+    # 5. 清空旧梯度，初始化累计 loss，并融合奖励和优势的 metadata
+    optimizer.zero_grad(set_to_none=True)
+    total_loss = torch.zeros((), device=device)
+    entropy_sum = torch.zeros((), device=device)
+    response_tokens = response_mask.sum()
+    if torch.any(response_mask.sum(dim=1) == 0):
+        raise ValueError("每条回答必须至少包含一个有效 token")
+    metadata |= metadata_step1
+    metadata |= metadata_step2
+
+    # 6. 对各个 microbatch 分别前向和反向传播，累积梯度(这样做的核心目的是在不增大单次显存占用的情况下，模拟一个更大的 effective batch。)
+    for start in range(0,batch_size,microbatch_size):
+        end = start + microbatch_size
+        # 6.1 切片当前 microbatch，计算每个目标 token 的 log_probs
+        result = run_get_response_log_probs(
+            model=model,
+            input_ids=input_ids[start:end],
+            labels=labels[start:end],
+            return_token_entropy=True,
+        )
+        entropy_sum += (
+            result["token_entropy"].detach() * response_mask[start:end]
+        ).sum()
+        # 6.2 同步切片 advantages、旧策略 log_probs 和 mask，计算逐 token 损失
+        per_token_loss, metadata_step3 = run_compute_policy_gradient_loss(
+            raw_rewards_or_advantages=advantages[start:end],
+            policy_log_probs=result["log_probs"],
+            importance_reweighting_method=importance_reweighting_method,
+            old_log_probs=(
+                old_log_probs[start:end] if old_log_probs is not None else None
+            ),
+            cliprange=cliprange,
+            response_mask=response_mask[start:end],
+        )
+        # 6.3 用回答 mask 筛选有效 token，将损失聚合为标量
+        loss = run_aggregate_loss_across_microbatch(
+            per_token_policy_gradient_loss=per_token_loss,
+            mask=response_mask[start:end],
+            loss_normalization=loss_normalization,
+            normalization_constant=normalization_constant,
+        )
+
+        # sequence 模式按累积步数缩放；constant 模式已使用完整 batch 的固定分母
+        if loss_normalization == "sequence":
+            loss = loss / gradient_accumulation_steps
+
+        # 6.4 累积梯度，循环内不清空梯度，也不更新参数
+        loss.backward()
+        # 6.5 累加用于日志的 loss，取各 microbatch 统计量的平均值
+        total_loss = total_loss + loss.detach()#it tells PyTorch: “I want the value, but I do not want gradient tracking for this tensor.”
+        for key, value in metadata_step3.items():
+            metadata[key] = metadata.get(key, 0) + value.detach() / gradient_accumulation_steps
+
+    metadata["token_entropy"] = entropy_sum / response_tokens
+    metadata["response_tokens"] = response_tokens.detach()
+    # 7. 所有梯度累积完成后统一裁剪，并记录裁剪前的梯度范数
+    if max_grad_norm is not None:
+        metadata["grad_norm"] = torch.nn.utils.clip_grad_norm_(
+            model.parameters(), max_norm=max_grad_norm
+        ).detach()
+
+    # 8. 更新一次模型参数，清空梯度，为下一次训练步做准备
+    optimizer.step()
+    optimizer.zero_grad(set_to_none=True)
+    # 9. 返回完整 batch 的累计 loss 和 metadata
+    return total_loss, metadata
 
 """
 The below adapters are used in the optional 
